@@ -1317,6 +1317,9 @@ static void cs_8409_dump_paths(struct hda_codec *codec, const char *label_string
 
 
 
+// forward declaration - needed by resume function
+static int cs_8409_boot_setup(struct hda_codec *codec);
+
 // renamed this function as we dont want it called on resume
 // because we are using an explicit version of build controls we can add it there
 
@@ -1640,35 +1643,67 @@ static int cs_8409_wait_for_resume(struct hda_codec *codec, int msleeptim, int t
 
 static int cs_8409_apple_resume(struct hda_codec *codec)
 {
-        myprintk("snd_hda_intel: cs_8409_apple_resume\n");
         struct cs8409_apple_spec *spec = codec->spec;
-        // check pm event option
-        if (codec->core.dev.power.power_state.event == PM_EVENT_ON)
-                { myprintk("snd_hda_intel: cs_8409_apple_resume pm event %d power is on\n", codec->core.dev.power.power_state.event); }
-        else if (codec->core.dev.power.power_state.event == PM_EVENT_RESUME)
-                { myprintk("snd_hda_intel: cs_8409_apple_resume pm event %d resume\n", codec->core.dev.power.power_state.event); }
-        else if (codec->core.dev.power.power_state.event == PM_EVENT_RESTORE)
-                { myprintk("snd_hda_intel: cs_8409_apple_resume pm event %d restore\n", codec->core.dev.power.power_state.event); }
-        else
-                { myprintk("snd_hda_intel: cs_8409_apple_resume pm event %d UNKNOWN!!\n", codec->core.dev.power.power_state.event); }
-	myprintk("snd_hda_intel: cs_8409_apple_resume codec_suspended %d\n", spec->codec_suspended);
-        // code copied from default resume patch ops
-	if (codec->patch_ops.init)
-	        codec->patch_ops.init(codec);
-	snd_hda_regmap_sync(codec);
+
+        myprintk("snd_hda_intel: cs_8409_apple_resume\n");
+        /* Reset driver-side state BEFORE running boot_setup so it sees the
+         * same initial values it did at probe time. Doing this after
+         * boot_setup left stale headset_phase==2 and play/capture flags in
+         * place, which altered boot_setup's branch decisions and left the
+         * codec partially reconfigured. */
+        spec->headset_phase = 0;
+        spec->play_init = 0;
+        spec->capture_init = 0;
+        spec->play_init_count = 0;
+        spec->capture_init_count = 0;
+
+        /* Re-run the full hardware init sequence to reprogram the CS8409
+         * and companion codec registers lost during sleep.
+         * cs_8409_boot_setup() -> cs_8409_boot_setup_real() calls
+         * enable_i2c() internally, which re-asserts the I2C master clock
+         * bit that suspend gated. */
+        cs_8409_boot_setup(codec);
+
+        /* Advance to the post-boot phase that the play/capture hooks
+         * expect (matches the ordering used in cs_8409_apple_init). */
+        spec->headset_phase = 2;
+
+        /* Re-enable unsolicited responses that suspend disabled. */
+        cs8409_enable_ur(codec, 1);
+
+        snd_hda_regmap_sync(codec);
+
+        /* Clear the suspended flag used by cs_8409_wait_for_resume so the
+         * unsolicited-event handler unblocks once resume completes. */
         spec->codec_suspended = 0;
-        //spec->subcodec_suspended = 0;
         myprintk("snd_hda_intel: end cs_8409_apple_resume\n");
         return 0;
 }
 
 static int cs_8409_apple_suspend(struct hda_codec *codec)
 {
-        myprintk("snd_hda_intel: cs_8409_apple_suspend\n");
-        // no additional code for this so just dummy it
         struct cs8409_apple_spec *spec = codec->spec;
+
+        myprintk("snd_hda_intel: cs_8409_apple_suspend\n");
+
+        /* Quiesce pin outputs first, before tearing down the I2C master,
+         * so any verb-translated activity completes against a live clock. */
+        snd_hda_shutup_pins(codec);
+
+        /* Disable unsolicited responses before sleep */
+        cs8409_enable_ur(codec, 0);
+
+        /* Cancel pending i2c clock disable worker, and only THEN gate the
+         * I2C master clock. Gating the clock before the steps above left
+         * the CS8409 I2C state machine mid-transaction; because the codec
+         * is held up by Vstby the wedged state survived warm reboot and
+         * caused EFI to skip the boot chime. */
+        cancel_delayed_work_sync(&spec->i2c_clk_work);
+        cs8409_disable_i2c_clock(codec);
+
+        /* Set the suspended flag used by cs_8409_wait_for_resume. */
         spec->codec_suspended = 1;
-        //spec->subcodec_suspended = 1;
+        myprintk("snd_hda_intel: end cs_8409_apple_suspend\n");
         return 0;
 }
 
